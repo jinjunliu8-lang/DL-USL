@@ -1,23 +1,47 @@
 spec DeepLearningTrainingPipeline v0.1:
 
 goal:
-  为一个通用深度学习监督学习任务生成可复现、可训练、可评估、可导出的训练工程。AI 必须明确数据、张量、模型、训练、评估、检查点、导出和验收标准，不能只生成一个无法验证的训练脚本。
+  为一个通用深度学习监督学习任务生成可信的 PyTorch 项目代码。AI 必须先生成可训练、可测试、可导出的 Python/PyTorch reference project，再生成验收测试和训练逻辑检查；只有 profile 证明瓶颈存在时，才允许进入 torch.compile 或 C++/CUDA custom operator 优化计划。
 
 actor MLUser:
   kind: human
-  description: 提出深度学习任务目标但不想深入学习训练框架细节的用户
+  description: 提出深度学习任务目标但不想反复约束训练工程细节的用户
 
 actor TrainingAgent:
   kind: ai_agent
-  description: 根据 DL-USL 规格生成训练工程、测试、日志和导出脚本
+  description: 根据 DL-USL 规格生成 PyTorch 项目、测试、日志、导出脚本和优化计划
 
 actor TrainingRuntime:
   kind: target_framework
-  description: PyTorch、TensorFlow 或 JAX 等目标训练框架
+  description: PyTorch 训练和推理运行时
 
 actor ExperimentTracker:
   kind: service
-  description: 记录配置、loss、metrics、checkpoint 和 export artifact
+  description: 记录配置、loss、metrics、profile、checkpoint 和 export artifact
+
+entity ProjectSkeleton:
+  config_file: configs/config.yaml
+  data_file: src/data.py
+  model_file: src/model.py
+  train_file: src/train.py
+  evaluate_file: src/evaluate.py
+  export_file: src/export.py
+  tests_dir: tests/
+  description: AI 必须生成的标准 PyTorch 项目骨架
+
+entity PythonReference:
+  language: python
+  framework: pytorch
+  required: true
+  description: 所有优化版本都必须对齐的 PyTorch reference implementation
+
+entity AcceptanceTests:
+  shape_test: tests/test_shapes.py
+  training_step_test: tests/test_training_step.py
+  eval_no_grad_test: tests/test_eval_no_grad.py
+  export_test: tests/test_export.py
+  optimization_test: tests/test_optimization_parity.py
+  description: AI 必须生成的 pytest 验收测试
 
 entity Dataset:
   train_source: ./data/train
@@ -35,7 +59,7 @@ entity Sample:
 entity Batch:
   input_tensor: tensor[batch,...]
   label_tensor: tensor[batch,...]
-  description: 训练和验证批次
+  description: 训练、验证和测试批次
 
 entity Model:
   architecture: task_specific_model
@@ -81,9 +105,47 @@ entity Checkpoint:
 
 entity ExportArtifact:
   path: ./artifacts/exports/model
-  format: onnx | torchscript | saved_model
+  format: onnx | torchscript
   state: pending | exported | verified
   description: 推理部署产物
+
+entity PerformanceProfile:
+  enabled: true
+  trigger: after_reference_tests_pass
+  output_path: ./artifacts/profile/profile.json
+  bottleneck_required_for_custom_operator: true
+  state: pending | profiled | bottleneck_found | no_bottleneck
+  description: 性能 profiling 结果，是进入优化阶段的证据
+
+entity TorchCompileConfig:
+  enabled: optional
+  check_graph_break: true
+  benchmark_before_after: true
+  fallback: eager_pytorch
+  description: PyTorch 原生编译优化配置，优先于 C++/CUDA
+
+entity BenchmarkResult:
+  compare_against: PythonReference
+  tolerance: 1e-5
+  speedup_required: 1.5x
+  state: pending | passed | failed
+  description: 优化前后性能和数值一致性的证据
+
+entity CustomOperatorPlan:
+  target: custom_operator
+  language: c++ | cuda
+  trigger: only_after_profiling
+  compare_against: PythonReference
+  opcheck_required: true
+  benchmark_required: true
+  fallback_required: true
+  description: C++/CUDA custom operator 计划，不是默认生成项
+
+entity FallbackPolicy:
+  use_python_reference_if_build_fails: true
+  use_python_reference_if_benchmark_fails: true
+  use_python_reference_if_parity_fails: true
+  description: 优化失败时必须回退到 PythonReference
 
 state Checkpoint:
   states: empty | candidate | best | archived
@@ -96,8 +158,28 @@ state ExportArtifact:
   pending -> exported
   exported -> verified
 
+state PerformanceProfile:
+  states: pending | profiled | bottleneck_found | no_bottleneck
+  pending -> profiled
+  profiled -> bottleneck_found
+  profiled -> no_bottleneck
+
+state BenchmarkResult:
+  states: pending | passed | failed
+  pending -> passed
+  pending -> failed
+
+flow GenerateProjectSkeleton:
+  when MLUser requests TrainingAgent to generate a deep learning project
+  if ProjectSkeleton config_file and data_file and model_file and train_file and evaluate_file and export_file are declared
+  then TrainingAgent creates ProjectSkeleton
+  and TrainingAgent creates PythonReference
+  and TrainingAgent creates AcceptanceTests
+  and TrainingAgent does not create CustomOperatorPlan by default
+  else reject PROJECT_SKELETON_INVALID
+
 flow PrepareData:
-  when MLUser requests TrainingAgent to build the training pipeline
+  when TrainingAgent builds Dataset loaders in PythonReference
   if Dataset train_source and valid_source exist
   and Dataset task_type is declared
   then TrainingAgent loads Sample from Dataset
@@ -153,7 +235,52 @@ flow ExportModel:
   and TrainingAgent marks ExportArtifact as verified
   else reject EXPORT_INVALID
 
+flow RunAcceptanceTests:
+  when TrainingAgent finishes PythonReference
+  if AcceptanceTests shape_test and training_step_test and eval_no_grad_test and export_test are declared
+  then TrainingAgent runs AcceptanceTests
+  and TrainingAgent verifies Batch and Prediction shapes
+  and TrainingAgent verifies training step updates Model
+  and TrainingAgent verifies evaluation does not update Optimizer
+  and TrainingAgent verifies ExportArtifact inference shape
+  else reject ACCEPTANCE_TESTS_INVALID
+
+flow ProfilePerformance:
+  when AcceptanceTests pass for PythonReference
+  if PerformanceProfile state is pending
+  then TrainingAgent profiles PythonReference
+  and ExperimentTracker records PerformanceProfile
+  and TrainingAgent marks PerformanceProfile as bottleneck_found or no_bottleneck
+  else reject PROFILE_INVALID
+
+flow ApplyTorchCompile:
+  when PerformanceProfile is profiled
+  if TorchCompileConfig enabled is true
+  and AcceptanceTests pass for PythonReference
+  then TrainingAgent applies TorchCompileConfig
+  and TrainingAgent checks graph break risk
+  and TrainingAgent runs AcceptanceTests again
+  and TrainingAgent creates BenchmarkResult against PythonReference
+  and TrainingAgent keeps TrainingRuntime fallback
+  else reject TORCH_COMPILE_INVALID
+
+flow PlanCustomOperator:
+  when PerformanceProfile state is bottleneck_found
+  if CustomOperatorPlan trigger is only_after_profiling
+  and PythonReference exists
+  and BenchmarkResult tolerance is declared
+  and FallbackPolicy use_python_reference_if_build_fails is true
+  then TrainingAgent may plan C++ or CUDA custom operator
+  and TrainingAgent requires parity test against PythonReference
+  and TrainingAgent requires opcheck for CustomOperatorPlan
+  and TrainingAgent requires benchmark before and after
+  and TrainingAgent requires FallbackPolicy
+  else reject CUSTOM_OPERATOR_NOT_ALLOWED
+
 rule:
+  must 生成 ProjectSkeleton 标准项目骨架
+  must 先生成 PythonReference
+  must 生成 AcceptanceTests
   must 明确 Dataset 的 train_source 和 valid_source
   must 明确 Batch input_tensor 和 label_tensor 的 shape
   must 明确 Prediction 的 shape
@@ -161,9 +288,19 @@ rule:
   must 记录 Loss 和 Metrics
   must 保存验证指标最好的 Checkpoint
   must 导出模型后验证 ExportArtifact
+  must profile_before_optimize 在优化前运行 PerformanceProfile
+  must torch_compile_benchmark 使用 TorchCompileConfig 时 benchmark before and after
+  must custom_operator_reference C++ 或 CUDA 优化必须对齐 PythonReference
+  must custom_operator_benchmark C++ 或 CUDA 优化必须有 BenchmarkResult
+  must custom_operator_fallback C++ 或 CUDA 优化必须有 FallbackPolicy
   must not 在 Evaluation 中更新 Optimizer
   must not eval_backward 在验证集或测试集上反向传播
   must not test_label_leakage 泄露测试集标签
+  must not custom_operator_without_profile 在没有 PerformanceProfile 证据时生成 C++ 或 CUDA
+
+error PROJECT_SKELETON_INVALID:
+  when: ProjectSkeleton 缺少标准项目文件或 PythonReference 未声明
+  message: 项目骨架无效
 
 error DATASET_INVALID:
   when: Dataset 路径不存在、任务类型缺失或 Batch shape 无效
@@ -188,6 +325,29 @@ error CHECKPOINT_INVALID:
 error EXPORT_INVALID:
   when: ExportArtifact 未导出、未验证或输出 shape 无效
   message: 模型导出无效
+
+error ACCEPTANCE_TESTS_INVALID:
+  when: AcceptanceTests 缺失或无法验证 shape、training、eval、export
+  message: 验收测试无效
+
+error PROFILE_INVALID:
+  when: PerformanceProfile 未运行或未记录瓶颈结论
+  message: 性能 profile 无效
+
+error TORCH_COMPILE_INVALID:
+  when: TorchCompileConfig 未通过测试、未检查 graph break 或没有 benchmark
+  message: torch compile 优化无效
+
+error CUSTOM_OPERATOR_NOT_ALLOWED:
+  when: 没有 profile 证据、没有 PythonReference、没有 benchmark 或没有 fallback
+  message: 不允许生成 C++ 或 CUDA custom operator
+
+test project_skeleton_is_generated:
+  given ProjectSkeleton standard files are declared
+  when TrainingAgent runs GenerateProjectSkeleton
+  then ProjectSkeleton is created
+  and PythonReference is created
+  and AcceptanceTests are created
 
 test data_pipeline_validates_shapes:
   given Dataset train_source and valid_source exist
@@ -234,20 +394,61 @@ test test_labels_are_not_leaked:
   and test_label_leakage is prevented
   and test labels are not used for training decisions
 
+test acceptance_tests_gate_optimization:
+  given PythonReference exists
+  and AcceptanceTests are declared
+  when TrainingAgent runs RunAcceptanceTests
+  then shape test passes
+  and training step test passes
+  and eval no grad test passes
+  and export test passes
+
+test profiling_happens_before_optimization:
+  given AcceptanceTests pass for PythonReference
+  when TrainingAgent runs ProfilePerformance
+  then profile_before_optimize is satisfied
+  and PerformanceProfile is recorded
+  and PerformanceProfile state is bottleneck_found or no_bottleneck
+
+test torch_compile_requires_benchmark:
+  given TorchCompileConfig enabled is true
+  and PerformanceProfile is profiled
+  when TrainingAgent runs ApplyTorchCompile
+  then torch_compile_benchmark is satisfied
+  and AcceptanceTests run again
+  and BenchmarkResult compares against PythonReference
+  and eager PyTorch fallback is kept
+
+test custom_operator_requires_profile_reference_benchmark_and_fallback:
+  given PerformanceProfile state is bottleneck_found
+  and PythonReference exists
+  when TrainingAgent runs PlanCustomOperator
+  then custom_operator_reference is satisfied
+  and custom_operator_benchmark is satisfied
+  and custom_operator_fallback is satisfied
+  and custom_operator_without_profile is prevented
+  and CustomOperatorPlan requires FallbackPolicy
+
 limit:
   may_modify:
-    - src/data/**
-    - src/models/**
-    - src/training/**
-    - src/evaluation/**
-    - src/export/**
-    - tests/deep-learning/**
+    - configs/**
+    - src/data.py
+    - src/model.py
+    - src/train.py
+    - src/evaluate.py
+    - src/export.py
+    - src/ops/**
+    - tests/**
+    - artifacts/profile/**
   must_not_modify:
     - data/raw/**
     - artifacts/checkpoints/**
     - artifacts/exports/**
 
 done:
+  ProjectSkeleton 标准项目骨架已生成
+  PythonReference 已生成并作为优化 reference
+  AcceptanceTests 已生成并通过
   数据加载和 Batch shape 检查通过
   ForwardPass 输出 Prediction shape 正确
   TrainingStep 会计算 Loss、裁剪梯度并更新 Optimizer
@@ -255,4 +456,8 @@ done:
   Loss、Metrics、Checkpoint 和 ExportArtifact 都被记录
   最佳 Checkpoint 已保存
   ExportArtifact 已用示例输入验证
+  PerformanceProfile 已在优化前记录
+  TorchCompileConfig 如启用必须通过测试和 benchmark
+  C++ 或 CUDA CustomOperatorPlan 只有在 profile 证明瓶颈后才允许
+  C++ 或 CUDA 优化如启用必须通过 PythonReference parity、BenchmarkResult 和 FallbackPolicy
   测试集标签不会泄露到训练过程
